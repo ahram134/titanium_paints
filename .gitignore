@@ -1,0 +1,16 @@
+# Sampah System
+node_modules/
+dist/
+.DS_Store
+
+# File Binary/Exe (Hasil Build)
+*.exe
+*.dll
+main
+
+# Folder Upload Gambar (Nanti di server kita buat baru)
+backend/uploads/
+uploads/
+
+# Environment Variables
+.env
