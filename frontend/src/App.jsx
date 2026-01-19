@@ -1,287 +1,326 @@
 import { useState, useEffect, useRef } from 'react'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts'
+import jsPDF from 'jspdf'
+import autoTable from 'jspdf-autotable'
+import { BarcodeScanner } from './Scanner'
 import './App.css'
 
 function App() {
-  // --- KONFIGURASI URL BACKEND (SUDAH ONLINE) ---
-  // Ini alamat dari Ngrok Backend Anda (sesuai screenshot)
-  // KEMBALIKAN KE LOCALHOST DULU
-  const API_URL = 'http://localhost:8080'
+  // Kalau ada di Vercel (Production), pakai URL Server. Kalau di Laptop, pakai Localhost.
+  const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:8080'
 
   // --- STATE ---
   const [products, setProducts] = useState([])
   const [history, setHistory] = useState([])
   const [cart, setCart] = useState([])
-  
   const [isLoading, setIsLoading] = useState(false)
+  const [showScanner, setShowScanner] = useState(false)
+
+  // AUTH & VIEW STATE
   const [isLoggedIn, setIsLoggedIn] = useState(false)
+  const [showLoginModal, setShowLoginModal] = useState(false) // State untuk buka/tutup form login
+  const [userRole, setUserRole] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
 
-  // FORM STATE
-  const [formMode, setFormMode] = useState('add') 
-  const [editId, setEditId] = useState(null)      
+  // ADMIN STATE
+  const [newUsername, setNewUsername] = useState('')
+  const [newPassword, setNewPassword] = useState('')
+  const [newRole, setNewRole] = useState('staff')
+  const [formMode, setFormMode] = useState('add')
+  const [editId, setEditId] = useState(null)
   const [formData, setFormData] = useState({
-    sku: '', name: '', price: '', stock: '', description: '', capital_price: '', hex_code: '#000000'
+    sku: '', name: '', price: '', stock: '', description: '', capital_price: '', hex_code: '#e2e8f0'
   })
   const [imageFile, setImageFile] = useState(null)
   const formRef = useRef(null)
 
-  // Visualizer State
-  const [selectedColor, setSelectedColor] = useState('#333')
-  const [selectedName, setSelectedName] = useState('Pilih Warna')
-
   // --- EFFECT ---
   useEffect(() => {
-    const savedUser = localStorage.getItem('user_role')
-    if (savedUser === 'admin') {
-      setIsLoggedIn(true)
-      fetchHistory() 
+    const savedRole = localStorage.getItem('user_role')
+    const savedName = localStorage.getItem('user_name')
+    if (savedRole) {
+      setIsLoggedIn(true); setUserRole(savedRole); setUsername(savedName || 'Staff')
+      if (savedRole === 'admin') fetchHistory()
     }
     fetchProducts()
   }, [])
 
-  // --- API CALLS (DENGAN HEADER NGROK BIAR GAK BLOCKED) ---
-  // Kita tambah header 'ngrok-skip-browser-warning' agar API langsung tembus tanpa halaman peringatan
-  const fetchWithNgrok = async (url, options = {}) => {
-    const headers = {
-      ...options.headers,
-      'ngrok-skip-browser-warning': 'true' 
-    }
-    return fetch(url, { ...options, headers })
-  }
+  const fetchProducts = () => { setIsLoading(true); fetch(`${API_URL}/products`).then(r => r.json()).then(d => setProducts(d || [])).finally(() => setIsLoading(false)) }
+  const fetchHistory = () => fetch(`${API_URL}/history`).then(r => r.json()).then(d => setHistory(d || []))
 
-  const fetchProducts = () => {
-    setIsLoading(true)
-    fetchWithNgrok(`${API_URL}/products`)
-      .then(res => res.json())
-      .then(data => {
-        setProducts(data || [])
-        if(data && data.length > 0 && selectedName === 'Pilih Warna') {
-           setSelectedColor(data[0].hex_code); setSelectedName(data[0].name)
-        }
-      })
-      .catch(err => console.error("Gagal ambil produk:", err))
-      .finally(() => setIsLoading(false))
-  }
+  // --- FEATURES ---
+  const handleDownloadExcel = () => window.open(`${API_URL}/report/excel`, '_blank')
 
-  const fetchHistory = () => fetchWithNgrok(`${API_URL}/history`).then(r=>r.json()).then(d=>setHistory(d||[]))
+  const handlePrintInvoice = (cartData, totalPayment) => {
+    const doc = new jsPDF()
+    // Nama Kasir: Jika login pakai username, jika tidak pakai "Pelanggan Mandiri"
+    const cashierName = isLoggedIn ? username : "Pelanggan Mandiri"
 
-  // --- LOGIKA KERANJANG & CHECKOUT ---
-  const addToCart = (p) => {
-    const exist = cart.find(i => i.product_id === p.id)
-    if (exist) setCart(cart.map(i => i.product_id === p.id ? { ...i, quantity: i.quantity + 1 } : i))
-    else setCart([...cart, { product_id: p.id, name: p.name, price: p.price, quantity: 1 }])
+    doc.setFontSize(18); doc.text("TITANIUM PAINTS", 105, 20, { align: "center" })
+    doc.setFontSize(10); doc.text("Jl. Raya Teknologi No. 1, Silicon Valley", 105, 26, { align: "center" })
+    doc.text("============================================", 105, 30, { align: "center" })
+    doc.text(`Kasir: ${cashierName}`, 14, 40)
+    doc.text(`Tanggal: ${new Date().toLocaleString()}`, 14, 45)
+
+    const tableRows = cartData.map(item => [
+      item.name, item.quantity.toString(),
+      `Rp ${item.price.toLocaleString()}`,
+      `Rp ${(item.price * item.quantity).toLocaleString()}`
+    ])
+
+    autoTable(doc, {
+      startY: 50, head: [["Produk", "Qty", "Harga", "Subtotal"]],
+      body: tableRows, theme: 'grid', styles: { fontSize: 10 },
+      headStyles: { fillColor: [37, 99, 235] }
+    })
+
+    const finalY = (doc.lastAutoTable ? doc.lastAutoTable.finalY : 100) + 10
+    doc.setFontSize(12); doc.text(`TOTAL BAYAR: Rp ${totalPayment.toLocaleString()}`, 195, finalY, { align: "right" })
+    doc.save(`Struk_Titanium_${Date.now()}.pdf`)
   }
 
   const handleCheckout = async () => {
     if (!cart.length) return alert("Keranjang kosong!")
-    if (!confirm("Bayar sekarang?")) return
+    if (!confirm("Proses pesanan ini?")) return
     setIsLoading(true)
     try {
-      const res = await fetchWithNgrok(`${API_URL}/order`, {
-        method: 'POST', 
-        headers: { 'Content-Type': 'application/json' }, 
-        body: JSON.stringify(cart)
+      const res = await fetch(`${API_URL}/order`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cart)
       })
-      if (res.ok) { alert("Sukses!"); setCart([]); fetchProducts(); if(isLoggedIn) fetchHistory(); }
-      else alert("Gagal transaksi")
-    } catch(e) { alert("Error") } finally { setIsLoading(false) }
+      if (res.ok) {
+        const totalAmount = cart.reduce((a, c) => a + (c.price * c.quantity), 0)
+        handlePrintInvoice(cart, totalAmount)
+        alert("Pesanan Berhasil! Silakan ambil struk.")
+        setCart([]); fetchProducts(); if (userRole === 'admin') fetchHistory();
+      } else {
+        const errMsg = await res.text(); alert("Gagal: " + errMsg);
+      }
+    } catch (e) { alert("Error Koneksi") } finally { setIsLoading(false) }
   }
 
-  // --- LOGIKA CRUD (ADMIN) ---
-  const handleEditClick = (p) => {
-    setFormMode('edit')
-    setEditId(p.id)
-    setFormData({ sku: p.sku, name: p.name, price: p.price, stock: p.stock, description: p.description, capital_price: p.capital_price, hex_code: p.hex_code })
-    setImageFile(null)
-    formRef.current?.scrollIntoView({ behavior: 'smooth' })
-  }
-
-  const handleCancelEdit = () => {
-    setFormMode('add'); setEditId(null); setImageFile(null)
-    setFormData({ sku: '', name: '', price: '', stock: '', description: '', capital_price: '', hex_code: '#000000' })
-  }
-
-  const handleSubmitProduct = async (e) => {
-    e.preventDefault()
-    const payload = new FormData()
-    Object.keys(formData).forEach(key => payload.append(key, formData[key]))
-    if (imageFile) payload.append('image', imageFile)
-    if (formMode === 'edit') payload.append('id', editId)
-
-    const url = formMode === 'edit' ? `${API_URL}/product/edit` : `${API_URL}/product/add`
-    setIsLoading(true)
-    try {
-      // Khusus FormData jangan set Content-Type manual, biarkan browser atur boundary
-      const res = await fetch(url, { 
-        method: 'POST', 
-        headers: { 'ngrok-skip-browser-warning': 'true' },
-        body: payload 
-      })
-      if (res.ok) { alert("Berhasil!"); handleCancelEdit(); fetchProducts(); }
-      else { alert("Gagal: " + await res.text()) }
-    } catch (err) { alert("Error server") } finally { setIsLoading(false) }
-  }
-
-  const handleDeleteClick = async (id) => {
-    if(!confirm("Yakin hapus?")) return
-    setIsLoading(true)
-    try {
-      const res = await fetchWithNgrok(`${API_URL}/product/delete?id=${id}`, { method: 'POST' })
-      if(res.ok) { alert("Terhapus!"); fetchProducts(); }
-      else alert("Gagal: " + await res.text())
-    } catch(e) { alert("Error") } finally { setIsLoading(false) }
-  }
-
-  const handleLogin = async (e) => {
-    e.preventDefault()
-    const res = await fetchWithNgrok(`${API_URL}/login`, { 
-      method: 'POST', 
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({username, password}) 
-    })
-    if(res.ok) { setIsLoggedIn(true); localStorage.setItem('user_role', 'admin'); fetchHistory(); }
-    else alert("Gagal Login")
-  }
-  const handleLogout = () => { setIsLoggedIn(false); localStorage.removeItem('user_role'); }
-
-  // --- LOGIKA CHART ---
-  const chartData = history.reduce((acc, curr) => {
-    const date = curr.date.substring(0, 10) 
-    const existing = acc.find(item => item.name === date)
-    if (existing) {
-      existing.Omzet += curr.total_price
-      existing.Profit += (curr.total_profit || 0)
+  const handleScanResult = (skuResult) => {
+    const foundProduct = products.find(p => p.sku === skuResult);
+    if (foundProduct) {
+      addToCart(foundProduct);
+      alert(`Produk Ditemukan: ${foundProduct.name}`);
+      setShowScanner(false);
     } else {
-      acc.push({ name: date, Omzet: curr.total_price, Profit: (curr.total_profit || 0) })
+      console.log("Barang tidak dikenal: " + skuResult);
     }
-    return acc
-  }, []).reverse()
+  }
 
-  const totalOmzet = history.reduce((a,c) => a+c.total_price, 0)
-  const totalProfit = history.reduce((a,c) => a+(c.total_profit||0), 0)
-  const totalCart = cart.reduce((a,c) => a+(c.price*c.quantity), 0)
+  // --- AUTH LOGIC ---
+  const handleLogin = async (e) => {
+    e.preventDefault(); setIsLoading(true)
+    try {
+      const res = await fetch(`${API_URL}/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) })
+      if (res.ok) {
+        const data = await res.json();
+        setIsLoggedIn(true);
+        setUserRole(data.role);
+        localStorage.setItem('user_role', data.role);
+        localStorage.setItem('user_name', username);
+        setShowLoginModal(false); // Tutup modal login
+        if (data.role === 'admin') fetchHistory()
+      } else { alert("Username/Password Salah") }
+    } catch (err) { alert("Error Server") } finally { setIsLoading(false) }
+  }
 
+  const handleLogout = () => {
+    setIsLoggedIn(false); setUserRole(''); setUsername(''); setCart([]);
+    localStorage.removeItem('user_role'); localStorage.removeItem('user_name');
+    setHistory([]);
+    setShowLoginModal(false);
+  }
+
+  const addToCart = (p) => {
+    const exist = cart.find(i => i.product_id === p.id);
+    if (exist) setCart(cart.map(i => i.product_id === p.id ? { ...i, quantity: i.quantity + 1 } : i));
+    else setCart([...cart, { product_id: p.id, name: p.name, price: p.price, quantity: 1 }])
+  }
+
+  // --- ADMIN CRUD ---
+  const handleSubmitProduct = async (e) => {
+    e.preventDefault(); const payload = new FormData();
+    Object.keys(formData).forEach(k => payload.append(k, formData[k]));
+    if (imageFile) payload.append('image', imageFile);
+    if (formMode === 'edit') payload.append('id', editId);
+
+    const url = formMode === 'edit' ? `${API_URL}/product/edit` : `${API_URL}/product/add`;
+    const res = await fetch(url, { method: 'POST', body: payload });
+    if (res.ok) { alert("Disimpan!"); setFormMode('add'); setFormData({ sku: '', name: '', price: '', stock: '', description: '', capital_price: '', hex_code: '#e2e8f0' }); fetchProducts(); }
+    else { alert("Gagal Simpan"); }
+  }
+
+  const handleDeleteClick = async (id) => { if (!confirm("Hapus?")) return; const res = await fetch(`${API_URL}/product/delete?id=${id}`, { method: 'POST' }); if (res.ok) { alert("Terhapus!"); fetchProducts(); } else { alert("Gagal: Produk ada di history"); } }
+  const handleRegisterUser = async (e) => { e.preventDefault(); if (!confirm(`Daftarkan user baru?`)) return; const res = await fetch(`${API_URL}/register`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: newUsername, password: newPassword, role: newRole }) }); if (res.ok) { alert("User Berhasil Dibuat!"); setNewUsername(''); setNewPassword(''); } else { alert("Gagal"); } }
+
+  const chartData = history.reduce((acc, curr) => { const d = curr.date.substring(0, 10); const e = acc.find(i => i.name === d); if (e) { e.Omzet += curr.total_price; e.Profit += (curr.total_profit || 0) } else { acc.push({ name: d, Omzet: curr.total_price, Profit: (curr.total_profit || 0) }) }; return acc }, []).reverse()
+
+  // --- TAMPILAN LOGIN MODAL ---
+  if (showLoginModal) {
+    return (
+      <div className="container">
+        <div className="login-box">
+          <h1 className="brand">STAFF AREA</h1>
+          <p style={{ color: '#64748b', marginBottom: '2rem' }}>Khusus Karyawan & Pimpinan</p>
+          <input placeholder="Username" onChange={e => setUsername(e.target.value)} style={{ marginBottom: '1rem' }} />
+          <input type="password" placeholder="Password" onChange={e => setPassword(e.target.value)} style={{ marginBottom: '1rem' }} />
+          <button onClick={handleLogin} className="btn-primary" style={{ padding: '12px' }}>MASUK</button>
+          <button onClick={() => setShowLoginModal(false)} style={{ marginTop: '10px', background: 'transparent', color: '#64748b', border: 'none', textDecoration: 'underline' }}>Kembali ke Toko</button>
+        </div>
+      </div>
+    )
+  }
+
+  // --- TAMPILAN UTAMA (TOKO & DASHBOARD) ---
   return (
-    <div style={{ padding: '20px', fontFamily: 'Segoe UI, sans-serif', maxWidth: '1200px', margin: 'auto', textAlign:'center' }}>
-      <h1 style={{color:'#333'}}>TITANIUM WHOLESALE</h1>
-      {isLoading && <div style={{position:'fixed', top:10, right:10, background:'gold', padding:'5px 15px', borderRadius:5, zIndex:999}}>⏳ Loading...</div>}
+    <div className="container">
+      {/* HEADER: Berubah tergantung Login/Belum */}
+      <div className="header">
+        <div>
+          <span className="brand">TITANIUM</span>
+          {isLoggedIn && <span className="role-badge">{userRole.toUpperCase()}</span>}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '1rem' }}>
+          {isLoggedIn ? (
+            <>
+              <span>Halo, <b>{username}</b></span>
+              <button onClick={handleLogout} className="btn-logout">Logout</button>
+            </>
+          ) : (
+            // Tombol rahasia staff
+            <button onClick={() => setShowLoginModal(true)} style={{ background: 'transparent', border: '1px solid #cbd5e1', padding: '5px 10px', fontSize: '0.8rem', color: '#64748b' }}>
+              🔒 Staff Login
+            </button>
+          )}
+        </div>
+      </div>
 
-      <div style={{display:'flex', gap:'30px', flexWrap:'wrap-reverse', justifyContent:'center'}}>
-        
-        {/* KIRI: KATALOG */}
-        <div style={{flex: 3, minWidth:'300px'}}>
-          <div style={{ display: 'flex', gap: '15px', justifyContent: 'center', flexWrap: 'wrap' }}>
+      {!isLoggedIn && (
+        <div style={{ marginBottom: '20px', padding: '20px', background: '#dbeafe', borderRadius: '10px', textAlign: 'center', color: '#1e40af' }}>
+          👋 <b>Selamat Datang!</b> Silakan pilih cat yang Anda inginkan dan lakukan pemesanan mandiri.
+        </div>
+      )}
+
+      <div className="main-grid">
+        {/* KATALOG PRODUK */}
+        <div>
+          <div className="product-grid">
             {products.map(p => (
-              <div key={p.id} style={{ border: '1px solid #ddd', padding: '15px', borderRadius: '10px', width: '200px', background: 'white', position:'relative', boxShadow:'0 2px 5px rgba(0,0,0,0.05)' }}>
-                {isLoggedIn && (
-                  <div style={{position:'absolute', top:5, right:5, display:'flex', gap:5}}>
-                    <button onClick={()=>handleEditClick(p)} style={{background:'#ffc107', border:'none', cursor:'pointer', borderRadius:'3px'}}>✏️</button>
-                    <button onClick={()=>handleDeleteClick(p.id)} style={{background:'#dc3545', color:'white', border:'none', cursor:'pointer', borderRadius:'3px'}}>🗑️</button>
+              <div key={p.id} className="card">
+                {p.stock < 5 && <div className="stock-critical">STOK MENIPIS</div>}
+
+                {/* EDIT & DELETE CUMA BUAT ADMIN */}
+                {isLoggedIn && userRole === 'admin' && (
+                  <div className="action-btn">
+                    <button onClick={() => { setFormMode('edit'); setEditId(p.id); setFormData(p); formRef.current?.scrollIntoView({ behavior: 'smooth' }) }} className="btn-icon btn-edit">✏️</button>
+                    <button onClick={() => handleDeleteClick(p.id)} className="btn-icon btn-delete">🗑️</button>
                   </div>
                 )}
-                {/* GAMBAR DARI URL PUBLIK */}
-                {p.image_url ? 
-                  <img src={`${API_URL}/uploads/${p.image_url}`} style={{width:'100%', height:'120px', objectFit:'cover', borderRadius:5}} /> : 
-                  <div style={{width:'100%', height:'120px', background:p.hex_code, borderRadius:5}}></div>
-                }
-                <h4 style={{margin:'10px 0 5px'}}>{p.name}</h4>
-                <div style={{fontSize:'12px', color:'#777'}}>{p.sku}</div>
-                <div style={{fontSize:'14px'}}>Stok: {p.stock}</div>
-                <div style={{color:'green', fontWeight:'bold', margin:'5px 0'}}>Rp {p.price.toLocaleString()}</div>
-                {p.stock > 0 ? 
-                  <button onClick={()=>addToCart(p)} style={{background:'#333', color:'white', padding:'8px', width:'100%', border:'none', cursor:'pointer', marginTop:5}}>+ Keranjang</button> : 
-                  <span style={{color:'red', fontWeight:'bold'}}>HABIS</span>
+
+                {p.image_url ? (
+                  <img
+                    src={p.image_url.startsWith('http') ? p.image_url : `${API_URL}/uploads/${p.image_url}`}
+                    alt={p.name}
+                  />
+                ) : (
+                  <div style={{ height: 140, background: p.hex_code, borderRadius: 8, marginBottom: '1rem' }}></div>
+                )}
+                <h4 className="card-title">{p.name}</h4>
+                <div className="stock-tag">SKU: {p.sku} • Stok: {p.stock}</div>
+
+                {/* HARGA */}
+                <div className="card-price">Rp {p.price.toLocaleString()}</div>
+                {/* Harga Modal disembunyikan untuk pembeli */}
+
+                {p.stock > 0 ?
+                  <button onClick={() => addToCart(p)} className="btn-primary">+ Keranjang</button>
+                  : <button disabled style={{ width: '100%', background: '#e2e8f0', color: '#94a3b8', marginTop: 10 }}>Habis</button>
                 }
               </div>
             ))}
           </div>
         </div>
 
-        {/* KANAN: KERANJANG */}
-        <div style={{flex: 1, minWidth:'250px', border:'2px solid #333', borderRadius:'10px', padding:'15px', background:'#fafafa', height:'fit-content'}}>
-          <h3>🛒 Keranjang</h3>
-          {cart.map((i,idx) => (
-             <div key={idx} style={{display:'flex', justifyContent:'space-between', borderBottom:'1px solid #eee', padding:'5px 0'}}>
-               <span>{i.name} x{i.quantity}</span><b>{(i.price*i.quantity).toLocaleString()}</b>
-             </div>
-          ))}
-          <div style={{textAlign:'right', fontWeight:'bold', marginTop:10}}>Total: Rp {totalCart.toLocaleString()}</div>
-          <button onClick={handleCheckout} style={{width:'100%', background:'green', color:'white', padding:10, border:'none', marginTop:10, cursor:'pointer'}}>CHECKOUT</button>
+        {/* KERANJANG BELANJA */}
+        <div className="cart-panel">
+          <h3 style={{ marginTop: 0 }}>🛒 Keranjang</h3>
+
+          <button
+            onClick={() => setShowScanner(!showScanner)}
+            style={{ width: '100%', marginBottom: '1rem', background: '#334155', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px' }}
+          >
+            {showScanner ? '❌ Tutup Kamera' : '📸 Scan Barcode'}
+          </button>
+
+          {showScanner && <BarcodeScanner onResult={handleScanResult} />}
+
+          {cart.length === 0 ? <p style={{ color: '#94a3b8', fontStyle: 'italic' }}>Belum ada barang...</p> :
+            cart.map((i, idx) => (
+              <div key={idx} className="cart-item">
+                <div>
+                  <div style={{ fontWeight: 600 }}>{i.name}</div>
+                  <div style={{ fontSize: '0.85rem', color: '#64748b' }}>x{i.quantity} @ {i.price.toLocaleString()}</div>
+                </div>
+                <div style={{ fontWeight: 700 }}>
+                  {(i.price * i.quantity).toLocaleString()}
+                </div>
+              </div>
+            ))
+          }
+
+          <div style={{ marginTop: '1.5rem', borderTop: '2px dashed #e2e8f0', paddingTop: '1rem' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '1rem', fontSize: '1.2rem', fontWeight: 800 }}>
+              <span>Total</span>
+              <span>Rp {cart.reduce((a, c) => a + (c.price * c.quantity), 0).toLocaleString()}</span>
+            </div>
+            <button onClick={handleCheckout} className="btn-success">
+              {isLoggedIn ? "BAYAR & CETAK" : "PESAN SEKARANG"}
+            </button>
+          </div>
         </div>
       </div>
 
-      <hr style={{margin:'40px 0'}}/>
-
-      {/* AREA ADMIN */}
-      <div style={{ background: '#f8f9fa', padding: '30px', borderRadius: '15px', textAlign:'left' }}>
-        {!isLoggedIn ? (
-          <div style={{textAlign:'center'}}>
-             <h3>🔒 Staff Login</h3>
-             <input placeholder="Username" onChange={e=>setUsername(e.target.value)} style={{padding:8, margin:5}} />
-             <input type="password" placeholder="Password" onChange={e=>setPassword(e.target.value)} style={{padding:8, margin:5}} />
-             <button onClick={handleLogin} style={{padding:'8px 20px', background:'black', color:'white'}}>Login</button>
+      {/* ADMIN SECTION: HANYA MUNCUL JIKA LOGIN ADMIN */}
+      {isLoggedIn && userRole === 'admin' && (
+        <div className="admin-section">
+          <div className="admin-title">
+            <h2 style={{ margin: 0 }}>👑 Admin Panel</h2>
+            <button onClick={handleDownloadExcel} className="btn-excel">📊 Download Laporan Excel</button>
           </div>
-        ) : (
-          <div>
-            <div style={{display:'flex', justifyContent:'space-between', marginBottom:20}}><h3>Executive Dashboard</h3><button onClick={handleLogout} style={{background:'red', color:'white', border:'none', padding:'5px 15px'}}>Logout</button></div>
-            
-            <div style={{background:'white', padding:'20px', borderRadius:'10px', marginBottom:'30px', boxShadow:'0 2px 5px rgba(0,0,0,0.1)'}}>
-              <h4>📈 Tren Penjualan Harian</h4>
-              <div style={{width: '100%', height: 300}}>
-                <ResponsiveContainer>
-                  <BarChart data={chartData}>
-                    <CartesianGrid strokeDasharray="3 3" />
-                    <XAxis dataKey="name" />
-                    <YAxis />
-                    <Tooltip />
-                    <Legend />
-                    <Bar dataKey="Omzet" fill="#007bff" name="Omzet" />
-                    <Bar dataKey="Profit" fill="#28a745" name="Profit" />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: '2rem' }}>
+            <div className="card">
+              <h4 style={{ marginTop: 0 }}>Grafik Penjualan</h4>
+              <div style={{ height: 300 }}><ResponsiveContainer><BarChart data={chartData}><CartesianGrid strokeDasharray="3 3" /><XAxis dataKey="name" /><YAxis /><Tooltip /><Legend /><Bar dataKey="Omzet" fill="#2563eb" /><Bar dataKey="Profit" fill="#22c55e" /></BarChart></ResponsiveContainer></div>
             </div>
 
-            <div ref={formRef} style={{background:'white', padding:20, borderRadius:10, border:'1px solid #ddd', marginBottom:30}}>
-              <h4 style={{color: formMode==='edit' ? '#e67e22' : '#333'}}>
-                {formMode === 'edit' ? `✏️ Sedang Mengedit: ID ${editId}` : '➕ Input Produk Baru'}
-              </h4>
-              <form onSubmit={handleSubmitProduct} style={{display:'grid', gridTemplateColumns:'1fr 1fr', gap:10}}>
-                <input placeholder="SKU" value={formData.sku} onChange={e=>setFormData({...formData, sku:e.target.value})} required style={{padding:8}}/>
-                <input placeholder="Nama" value={formData.name} onChange={e=>setFormData({...formData, name:e.target.value})} required style={{padding:8}}/>
-                <input type="number" placeholder="Harga Jual" value={formData.price} onChange={e=>setFormData({...formData, price:e.target.value})} required style={{padding:8}}/>
-                <input type="number" placeholder="Modal" value={formData.capital_price} onChange={e=>setFormData({...formData, capital_price:e.target.value})} required style={{padding:8}}/>
-                <input type="number" placeholder="Stok" value={formData.stock} onChange={e=>setFormData({...formData, stock:e.target.value})} required style={{padding:8}}/>
-                <input type="color" value={formData.hex_code} onChange={e=>setFormData({...formData, hex_code:e.target.value})} title="Warna" style={{height:40}}/>
-                <div style={{gridColumn:'span 2'}}>
-                  <label>Foto ({formMode === 'edit' ? 'Biarkan kosong jika tidak ganti' : 'Wajib Upload'}):</label>
-                  <input type="file" onChange={e=>setImageFile(e.target.files[0])} />
-                </div>
-                <textarea placeholder="Deskripsi" value={formData.description} onChange={e=>setFormData({...formData, description:e.target.value})} style={{gridColumn:'span 2', padding:8}}></textarea>
-                {formMode === 'edit' ? (
-                   <div style={{gridColumn:'span 2', display:'flex', gap:10}}>
-                     <button type="submit" style={{flex:1, background:'#e67e22', color:'white', border:'none', padding:10, cursor:'pointer'}}>UPDATE</button>
-                     <button type="button" onClick={handleCancelEdit} style={{flex:1, background:'#95a5a6', color:'white', border:'none', padding:10, cursor:'pointer'}}>BATAL</button>
-                   </div>
-                ) : (
-                   <button type="submit" style={{gridColumn:'span 2', background:'#007bff', color:'white', border:'none', padding:10, cursor:'pointer'}}>SIMPAN BARU</button>
-                )}
-              </form>
+            <div className="card">
+              <h4 style={{ marginTop: 0 }}>Tambah Staff</h4>
+              <input placeholder="Username Baru" value={newUsername} onChange={e => setNewUsername(e.target.value)} style={{ marginBottom: 10 }} />
+              <input placeholder="Password" value={newPassword} onChange={e => setNewPassword(e.target.value)} style={{ marginBottom: 10 }} />
+              <select value={newRole} onChange={e => setNewRole(e.target.value)} style={{ marginBottom: 15 }}><option value="staff">Staff Kasir</option><option value="admin">Administrator</option></select>
+              <button onClick={handleRegisterUser} className="btn-primary" style={{ background: '#7c3aed' }}>Rekrut Pegawai</button>
             </div>
-
-            <div style={{display:'flex', gap:20, marginBottom:20}}>
-               <div style={{padding:15, background:'white', borderLeft:'4px solid blue', flex:1}}>Omzet: <b>Rp {totalOmzet.toLocaleString()}</b></div>
-               <div style={{padding:15, background:'white', borderLeft:'4px solid green', flex:1}}>Profit: <b>Rp {totalProfit.toLocaleString()}</b></div>
-            </div>
-            <table style={{width:'100%', background:'white', fontSize:14}}>
-              <thead><tr style={{background:'#eee'}}><th>Tgl</th><th>Produk</th><th>Qty</th><th>Omzet</th><th>Cuan</th></tr></thead>
-              <tbody>{history.map(h=>(<tr key={h.id}><td>{h.date.substring(0,16)}</td><td>{h.product_name}</td><td>{h.quantity}</td><td>Rp {h.total_price.toLocaleString()}</td><td style={{color:'green'}}>Rp {h.total_profit.toLocaleString()}</td></tr>))}</tbody>
-            </table>
           </div>
-        )}
-      </div>
+
+          <div ref={formRef} className="card" style={{ marginTop: '2rem' }}>
+            <h4 style={{ marginTop: 0, marginBottom: '1.5rem' }}>📦 {formMode === 'edit' ? 'Edit Produk' : 'Input Produk Baru'}</h4>
+            <form onSubmit={handleSubmitProduct} className="form-grid">
+              <div><label style={{ fontSize: 12, fontWeight: 'bold' }}>Nama Produk</label><input value={formData.name} onChange={e => setFormData({ ...formData, name: e.target.value })} required /></div>
+              <div><label style={{ fontSize: 12, fontWeight: 'bold' }}>SKU / Kode</label><input value={formData.sku} onChange={e => setFormData({ ...formData, sku: e.target.value })} required /></div>
+              <div><label style={{ fontSize: 12, fontWeight: 'bold' }}>Harga Jual</label><input type="number" value={formData.price} onChange={e => setFormData({ ...formData, price: e.target.value })} required /></div>
+              <div><label style={{ fontSize: 12, fontWeight: 'bold' }}>Harga Modal</label><input type="number" value={formData.capital_price} onChange={e => setFormData({ ...formData, capital_price: e.target.value })} required /></div>
+              <div><label style={{ fontSize: 12, fontWeight: 'bold' }}>Stok Awal</label><input type="number" value={formData.stock} onChange={e => setFormData({ ...formData, stock: e.target.value })} required /></div>
+              <div><label style={{ fontSize: 12, fontWeight: 'bold' }}>Warna</label><div style={{ display: 'flex', gap: 10 }}><input type="color" value={formData.hex_code} onChange={e => setFormData({ ...formData, hex_code: e.target.value })} style={{ height: 42, width: 60, padding: 2 }} /><input value={formData.hex_code} onChange={e => setFormData({ ...formData, hex_code: e.target.value })} /></div></div>
+              <div style={{ gridColumn: 'span 2' }}><label style={{ fontSize: 12, fontWeight: 'bold' }}>Upload Foto</label><input type="file" onChange={e => setImageFile(e.target.files[0])} style={{ background: 'white' }} /></div>
+              <button type="submit" className="btn-primary" style={{ gridColumn: 'span 2', background: formMode === 'edit' ? '#f59e0b' : '#2563eb' }}>{formMode === 'edit' ? 'UPDATE PRODUK' : 'SIMPAN PRODUK'}</button>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
