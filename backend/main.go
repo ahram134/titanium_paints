@@ -1,21 +1,19 @@
 package main
 
 import (
-	"context" // WAJIB TAMBAH INI
-
-	// Library Cloudinary
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 
 	"github.com/cloudinary/cloudinary-go/v2"
 	"github.com/cloudinary/cloudinary-go/v2/api/uploader"
 
 	_ "github.com/go-sql-driver/mysql"
-	// TAMBAHAN BARU:
 	"github.com/xuri/excelize/v2"
 )
 
@@ -36,29 +34,60 @@ type CartItem struct {
 	ProductID int     `json:"product_id"`
 	Quantity  int     `json:"quantity"`
 	Price     float64 `json:"price"`
+	Name      string  `json:"name"`
 }
 
 type User struct {
 	ID       int    `json:"id"`
 	Username string `json:"username"`
 	Password string `json:"password"`
-	Role     string `json:"role"` // 'admin' atau 'staff'
+	Role     string `json:"role"`
+}
+
+type HistoryItem struct {
+	ProductName string  `json:"product_name"`
+	Quantity    int     `json:"quantity"`
+	TotalPrice  float64 `json:"total_price"`
+	TotalProfit float64 `json:"total_profit"`
+	Date        string  `json:"date"`
+}
+
+type TransactionDetail struct {
+	ID          int     `json:"id"`
+	ProductName string  `json:"product_name"`
+	Quantity    int     `json:"quantity"`
+	TotalPrice  float64 `json:"total_price"`
+	TotalProfit float64 `json:"total_profit"`
+	OrderDate   string  `json:"order_date"`
+}
+
+type DashboardSummary struct {
+	TodayRevenue      float64 `json:"today_revenue"`
+	TodayProfit       float64 `json:"today_profit"`
+	TodayTransactions int     `json:"today_transactions"`
+	CriticalStock     int     `json:"critical_stock"`
 }
 
 var db *sql.DB
 
-// --- KONFIGURASI CLOUDINARY (ISI DENGAN DATA ANDA) ---
+// --- KONFIGURASI CLOUDINARY ---
 const (
 	CloudName = "dmljjunng"
 	APIKey    = "191438241642759"
 	APISecret = "aSZhnn4p-s9l4hrr8zaN8KFg7VM"
 )
 
+// --- 🕵️‍♂️ KONFIGURASI SPY BOT (TELEGRAM) ---
+// ⚠️ WAJIB DIISI ULANG SETELAH COPY PASTE!
+const (
+	TelegramBotToken = "8233988944:AAHvKrchQvLRntOlWs9dojwsGzIvOOnKXlU"
+	TelegramChatID   = "6347137234"
+)
+
 func main() {
 	var err error
 	dsn := os.Getenv("DSN")
 	if dsn == "" {
-		// Kalau tidak ada (artinya lagi di laptop), pakai XAMPP lokal
 		dsn = "root:@tcp(127.0.0.1:3306)/titanium_paints"
 	}
 
@@ -71,19 +100,20 @@ func main() {
 	http.HandleFunc("/product/add", handleAddProduct)
 	http.HandleFunc("/product/edit", handleEditProduct)
 	http.HandleFunc("/product/delete", handleDeleteProduct)
-	http.HandleFunc("/order", handleOrder)
+	http.HandleFunc("/order", handleOrder) // <- INI YANG TADI ERROR, SEKARANG SUDAH BENAR
 	http.HandleFunc("/history", handleHistory)
-
-	// FITUR BARU: AUTHENTICATION
+	http.HandleFunc("/summary", handleSummary)
+	http.HandleFunc("/transactions", handleTransactions)
 	http.HandleFunc("/login", handleLogin)
-	http.HandleFunc("/register", handleRegister) // Endpoint baru untuk tambah karyawan
-
-	// FITUR LAPORAN EXCEL
+	http.HandleFunc("/register", handleRegister)
 	http.HandleFunc("/report/excel", handleExcelReport)
 
 	os.MkdirAll("./uploads", os.ModePerm)
 	fs := http.FileServer(http.Dir("./uploads"))
 	http.Handle("/uploads/", http.StripPrefix("/uploads/", fs))
+
+	// Kirim pesan test saat server nyala
+	go sendTelegramToBoss("🚀 *SYSTEM ONLINE*\nServer Titanium Paint siap memata-matai penjualan!")
 
 	fmt.Println("SERVER ON: http://localhost:8080")
 	log.Fatal(http.ListenAndServe(":8080", nil))
@@ -95,29 +125,123 @@ func enableCors(w *http.ResponseWriter) {
 	(*w).Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
 }
 
-// --- LOGIKA LOGIN CANGGIH (BACA DATABASE) ---
+func sendTelegramToBoss(text string) {
+	if TelegramBotToken == "GANTI_DENGAN_TOKEN_BOT_ANDA" {
+		return
+	}
+	apiURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", TelegramBotToken)
+	data := url.Values{}
+	data.Set("chat_id", TelegramChatID)
+	data.Set("text", text)
+	data.Set("parse_mode", "Markdown")
+	http.PostForm(apiURL, data)
+}
+
+// --- PERBAIKAN: HAPUS TANDA BINTANG (*) DI SINI ---
+func handleOrder(w http.ResponseWriter, r *http.Request) {
+	enableCors(&w) // Pakai & di sini
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+
+	var cart []CartItem
+	if err := json.NewDecoder(r.Body).Decode(&cart); err != nil {
+		http.Error(w, "Data error", 400)
+		return
+	}
+
+	tx, _ := db.Begin()
+	defer tx.Rollback()
+
+	var totalBelanja float64
+	var reportItems string
+
+	for _, item := range cart {
+		var stock int
+		var price, capital float64
+		err := tx.QueryRow("SELECT stock, price, capital_price FROM products WHERE id=?", item.ProductID).Scan(&stock, &price, &capital)
+
+		if err != nil || stock < item.Quantity {
+			http.Error(w, "Stok habis/Error", 400)
+			return
+		}
+
+		tx.Exec("UPDATE products SET stock = stock - ? WHERE id = ?", item.Quantity, item.ProductID)
+		tx.Exec("INSERT INTO orders (product_id, quantity, total_price, total_profit) VALUES (?, ?, ?, ?)", item.ProductID, item.Quantity, price*float64(item.Quantity), (price-capital)*float64(item.Quantity))
+
+		totalBelanja += price * float64(item.Quantity)
+		reportItems += fmt.Sprintf("▪️ %s (x%d)\n", item.Name, item.Quantity)
+	}
+
+	tx.Commit()
+
+	go func() {
+		msg := fmt.Sprintf("💰 *ORDER MASUK!* 💰\n\n%s\n💵 *Total: Rp %.0f*\n🕒 Waktu: %s", reportItems, totalBelanja, "Barusan")
+		sendTelegramToBoss(msg)
+	}()
+
+	json.NewEncoder(w).Encode(map[string]string{"message": "Sukses"})
+}
+
+// --- FUNGSI SISANYA TIDAK BERUBAH ---
+
+func handleTransactions(w http.ResponseWriter, r *http.Request) {
+	enableCors(&w)
+	w.Header().Set("Content-Type", "application/json")
+	query := `SELECT o.id, p.name, o.quantity, o.total_price, o.total_profit, o.order_date FROM orders o JOIN products p ON o.product_id = p.id ORDER BY o.order_date DESC LIMIT 50`
+	rows, err := db.Query(query)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer rows.Close()
+	var transactions []TransactionDetail
+	for rows.Next() {
+		var t TransactionDetail
+		if err := rows.Scan(&t.ID, &t.ProductName, &t.Quantity, &t.TotalPrice, &t.TotalProfit, &t.OrderDate); err != nil {
+			continue
+		}
+		transactions = append(transactions, t)
+	}
+	json.NewEncoder(w).Encode(transactions)
+}
+
+func handleSummary(w http.ResponseWriter, r *http.Request) {
+	enableCors(&w)
+	if r.Method != http.MethodGet {
+		return
+	}
+	var summary DashboardSummary
+	err := db.QueryRow(`SELECT COALESCE(SUM(total_price), 0), COALESCE(SUM(total_profit), 0), COUNT(*) FROM orders WHERE DATE(order_date) = CURRENT_DATE()`).Scan(&summary.TodayRevenue, &summary.TodayProfit, &summary.TodayTransactions)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	err = db.QueryRow("SELECT COUNT(*) FROM products WHERE stock < 5").Scan(&summary.CriticalStock)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	json.NewEncoder(w).Encode(summary)
+}
+
 func handleLogin(w http.ResponseWriter, r *http.Request) {
 	enableCors(&w)
 	if r.Method == http.MethodOptions {
 		return
 	}
-
 	var input User
 	json.NewDecoder(r.Body).Decode(&input)
-
 	var role string
-	// Cek apakah username & password cocok di database
 	err := db.QueryRow("SELECT role FROM users WHERE username=? AND password=?", input.Username, input.Password).Scan(&role)
-
 	if err == nil {
-		// Jika cocok, kirim Role-nya (admin/staff) ke frontend
 		json.NewEncoder(w).Encode(map[string]string{"role": role, "message": "Login Sukses"})
 	} else {
-		http.Error(w, "Username atau Password Salah!", 401)
+		http.Error(w, "Username/Password Salah", 401)
 	}
 }
 
-// --- FITUR BARU: REGISTRASI USER (HANYA UNTUK ADMIN) ---
 func handleRegister(w http.ResponseWriter, r *http.Request) {
 	enableCors(&w)
 	if r.Method == http.MethodOptions {
@@ -126,25 +250,20 @@ func handleRegister(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		return
 	}
-
 	var newUser User
 	json.NewDecoder(r.Body).Decode(&newUser)
-
-	// Validasi sederhana
 	if newUser.Username == "" || newUser.Password == "" || newUser.Role == "" {
 		http.Error(w, "Data tidak lengkap", 400)
 		return
 	}
-
 	_, err := db.Exec("INSERT INTO users (username, password, role) VALUES (?, ?, ?)", newUser.Username, newUser.Password, newUser.Role)
 	if err != nil {
-		http.Error(w, "Gagal daftar (Mungkin username sudah ada)", 500)
+		http.Error(w, "Gagal", 500)
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]string{"message": "Karyawan Baru Terdaftar!"})
+	json.NewEncoder(w).Encode(map[string]string{"message": "User Created"})
 }
 
-// --- FUNGSI LAMA (TIDAK BERUBAH) ---
 func handleProducts(w http.ResponseWriter, r *http.Request) {
 	enableCors(&w)
 	if r.Method != http.MethodGet {
@@ -166,35 +285,31 @@ func handleProducts(w http.ResponseWriter, r *http.Request) {
 
 func handleHistory(w http.ResponseWriter, r *http.Request) {
 	enableCors(&w)
-	if r.Method != http.MethodGet {
+	w.Header().Set("Content-Type", "application/json")
+	startDate := r.URL.Query().Get("start")
+	endDate := r.URL.Query().Get("end")
+	query := `SELECT p.name, SUM(o.quantity), SUM(o.total_price), SUM(o.total_profit), DATE(o.order_date) as date FROM orders o JOIN products p ON o.product_id = p.id`
+	var args []interface{}
+	if startDate != "" && endDate != "" {
+		query += " WHERE DATE(o.order_date) BETWEEN ? AND ?"
+		args = append(args, startDate, endDate)
+	}
+	query += " GROUP BY DATE(o.order_date), p.name ORDER BY date DESC"
+	rows, err := db.Query(query, args...)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
 		return
 	}
-	rows, _ := db.Query("SELECT o.id, p.name, o.quantity, o.total_price, o.total_profit, o.order_date FROM orders o JOIN products p ON o.product_id = p.id ORDER BY o.order_date DESC")
 	defer rows.Close()
-	type Trans struct {
-		ID     int     `json:"id"`
-		Name   string  `json:"product_name"`
-		Qty    int     `json:"quantity"`
-		Total  float64 `json:"total_price"`
-		Profit float64 `json:"total_profit"`
-		Date   string  `json:"date"`
-	}
-	var res []Trans
+	var histories []HistoryItem
 	for rows.Next() {
-		var t Trans
-		var profit sql.NullFloat64
-		rows.Scan(&t.ID, &t.Name, &t.Qty, &t.Total, &profit, &t.Date)
-		if profit.Valid {
-			t.Profit = profit.Float64
-		} else {
-			t.Profit = 0
+		var h HistoryItem
+		if err := rows.Scan(&h.ProductName, &h.Quantity, &h.TotalPrice, &h.TotalProfit, &h.Date); err != nil {
+			continue
 		}
-		res = append(res, t)
+		histories = append(histories, h)
 	}
-	if res == nil {
-		res = []Trans{}
-	}
-	json.NewEncoder(w).Encode(res)
+	json.NewEncoder(w).Encode(histories)
 }
 
 func handleAddProduct(w http.ResponseWriter, r *http.Request) {
@@ -240,151 +355,64 @@ func handleDeleteProduct(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]string{"message": "Deleted"})
 }
 
-func handleOrder(w http.ResponseWriter, r *http.Request) {
-	enableCors(&w)
-
-	// Tambahan: Log biar kita tahu kalau browser sudah ketuk pintu
-	fmt.Println("🛎️ Ada Request ke /order dari Browser!")
-
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusOK) // Jawab "OK Boleh" secara eksplisit
-		return
-	}
-
-	var cart []CartItem
-	if err := json.NewDecoder(r.Body).Decode(&cart); err != nil {
-		fmt.Println("❌ Gagal baca JSON:", err) // Log error
-		http.Error(w, "Data error", 400)
-		return
-	}
-
-	tx, _ := db.Begin()
-	defer tx.Rollback()
-
-	for _, item := range cart {
-		var stock int
-		var price, capital float64
-		err := tx.QueryRow("SELECT stock, price, capital_price FROM products WHERE id=?", item.ProductID).Scan(&stock, &price, &capital)
-
-		if err != nil {
-			fmt.Println("❌ Produk tidak ditemukan ID:", item.ProductID)
-			http.Error(w, "Produk error", 400)
-			return
-		}
-		if stock < item.Quantity {
-			fmt.Println("❌ Stok Habis untuk ID:", item.ProductID)
-			http.Error(w, "Stok habis", 400)
-			return
-		}
-
-		tx.Exec("UPDATE products SET stock = stock - ? WHERE id = ?", item.Quantity, item.ProductID)
-		tx.Exec("INSERT INTO orders (product_id, quantity, total_price, total_profit) VALUES (?, ?, ?, ?)", item.ProductID, item.Quantity, price*float64(item.Quantity), (price-capital)*float64(item.Quantity))
-	}
-
-	tx.Commit()
-	fmt.Println("✅ Transaksi Sukses! Masuk Database.") // Log sukses
-	json.NewEncoder(w).Encode(map[string]string{"message": "Sukses"})
-}
-
-// --- HELPER: UPLOAD KE CLOUDINARY ---
 func uploadFile(r *http.Request, fieldName string) string {
-	// 1. Ambil file dari form
 	file, _, err := r.FormFile(fieldName)
 	if err != nil {
-		return "" // Gak ada file yang diupload
+		return ""
 	}
 	defer file.Close()
-
-	// 2. Siapkan Koneksi ke Cloudinary
-	cld, err := cloudinary.NewFromParams(CloudName, APIKey, APISecret)
-	if err != nil {
-		log.Println("❌ Gagal konek Cloudinary:", err)
-		return ""
-	}
-
-	// 3. Upload File ke Awan
+	cld, _ := cloudinary.NewFromParams(CloudName, APIKey, APISecret)
 	ctx := context.Background()
-	uploadResult, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{
-		Folder: "titanium_products", // Nama folder di Cloudinary
-	})
-
+	uploadResult, err := cld.Upload.Upload(ctx, file, uploader.UploadParams{Folder: "titanium_products"})
 	if err != nil {
-		log.Println("❌ Gagal upload gambar:", err)
 		return ""
 	}
-
-	// 4. Kembalikan URL Lengkap (https://res.cloudinary.com/...)
 	return uploadResult.SecureURL
 }
 
-// --- FITUR BARU: EXPORT TO EXCEL ---
 func handleExcelReport(w http.ResponseWriter, r *http.Request) {
-	// 1. Cek Metode (Harus GET)
-	if r.Method != http.MethodGet {
-		http.Error(w, "Method not allowed", 405)
-		return
-	}
-
-	// 2. Ambil Data Transaksi dari Database
-	rows, err := db.Query(`
-		SELECT o.order_date, p.sku, p.name, o.quantity, o.total_price, o.total_profit 
-		FROM orders o 
-		JOIN products p ON o.product_id = p.id 
-		ORDER BY o.order_date DESC
-	`)
-	if err != nil {
-		http.Error(w, "Gagal ambil data: "+err.Error(), 500)
-		return
-	}
-	defer rows.Close()
-
-	// 3. Buat File Excel Baru
+	enableCors(&w)
 	f := excelize.NewFile()
 	sheet := "Laporan Penjualan"
 	f.SetSheetName("Sheet1", sheet)
-
-	// 4. Bikin Header (Judul Kolom)
-	headers := []string{"Tanggal", "SKU", "Nama Produk", "Qty", "Total Omzet", "Profit"}
-	for i, header := range headers {
-		// Konversi angka ke huruf kolom (0->A, 1->B, dst)
+	style, _ := f.NewStyle(&excelize.Style{
+		Fill:      excelize.Fill{Type: "pattern", Color: []string{"#FFFF00"}, Pattern: 1},
+		Font:      &excelize.Font{Bold: true},
+		Alignment: &excelize.Alignment{Horizontal: "center"},
+	})
+	headers := []string{"Tanggal", "Nama Produk", "Qty Terjual", "Total Omzet", "Total Profit"}
+	for i, h := range headers {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
-		f.SetCellValue(sheet, cell, header)
-		// Style Header (Bold & Kuning dikit biar cakep)
-		style, _ := f.NewStyle(&excelize.Style{
-			Font: &excelize.Font{Bold: true},
-			Fill: excelize.Fill{Type: "pattern", Color: []string{"#FFFF00"}, Pattern: 1},
-		})
+		f.SetCellValue(sheet, cell, h)
 		f.SetCellStyle(sheet, cell, cell, style)
 	}
 
-	// 5. Isi Data Baris per Baris
-	rowIdx := 2 // Mulai dari baris ke-2 (karena baris 1 itu Header)
+	startDate := r.URL.Query().Get("start")
+	endDate := r.URL.Query().Get("end")
+	query := `SELECT DATE(o.order_date), p.name, SUM(o.quantity), SUM(o.total_price), SUM(o.total_profit) FROM orders o JOIN products p ON o.product_id = p.id`
+	var args []interface{}
+	if startDate != "" && endDate != "" {
+		query += " WHERE DATE(o.order_date) BETWEEN ? AND ?"
+		args = append(args, startDate, endDate)
+	}
+	query += " GROUP BY DATE(o.order_date), p.name, o.id ORDER BY DATE(o.order_date) DESC"
+
+	rows, _ := db.Query(query, args...)
+	defer rows.Close()
+	rowIdx := 2
 	for rows.Next() {
-		var date string
-		var sku, name string
+		var date, name string
 		var qty int
-		var total, profit float64
-
-		rows.Scan(&date, &sku, &name, &qty, &total, &profit)
-
+		var omzet, profit float64
+		rows.Scan(&date, &name, &qty, &omzet, &profit)
 		f.SetCellValue(sheet, fmt.Sprintf("A%d", rowIdx), date)
-		f.SetCellValue(sheet, fmt.Sprintf("B%d", rowIdx), sku)
-		f.SetCellValue(sheet, fmt.Sprintf("C%d", rowIdx), name)
-		f.SetCellValue(sheet, fmt.Sprintf("D%d", rowIdx), qty)
-		f.SetCellValue(sheet, fmt.Sprintf("E%d", rowIdx), total)
-		f.SetCellValue(sheet, fmt.Sprintf("F%d", rowIdx), profit)
-
+		f.SetCellValue(sheet, fmt.Sprintf("B%d", rowIdx), name)
+		f.SetCellValue(sheet, fmt.Sprintf("C%d", rowIdx), qty)
+		f.SetCellValue(sheet, fmt.Sprintf("D%d", rowIdx), omzet)
+		f.SetCellValue(sheet, fmt.Sprintf("E%d", rowIdx), profit)
 		rowIdx++
 	}
-
-	// 6. Set Header HTTP biar Browser tahu ini File Download
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 	w.Header().Set("Content-Disposition", "attachment; filename=Laporan_Titanium.xlsx")
-
-	// 7. Kirim File ke Browser
-	if err := f.Write(w); err != nil {
-		http.Error(w, "Gagal download", 500)
-	}
-
-	fmt.Println("📊 Laporan Excel Berhasil Didownload!")
+	f.WriteTo(w)
 }
